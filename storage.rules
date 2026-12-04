@@ -1,0 +1,11 @@
+rules_version = '2';
+
+// Cloud Storage Security Rules voor GoFitness (GOF-73).
+// GoFitness gebruikt geen Firebase Cloud Storage; alle toegang is standaard geblokkeerd.
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

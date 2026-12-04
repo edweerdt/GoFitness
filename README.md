@@ -43,19 +43,29 @@ De sync werkt volledig client-side: je data staat in de verborgen app-map (`appD
 - De data staat als `gofitness-data.json` in de app-map van je Google Drive; die map is alleen toegankelijk voor deze app en telt als automatische backup.
 - Offline? De app werkt gewoon door en synchroniseert zodra je weer online bent.
 
-## 🔐 Firestore security rules (vrienden en gedeelde schema's)
+## 🔐 Firebase security rules (vrienden en gedeelde schema's)
 
 De vriendenfunctie en de deelcodes (`GF-XXXX-XXXX`) gebruiken Firestore. De bijbehorende
-security rules staan in `firestore.rules`, zodat ze reviewbaar en reproduceerbaar zijn.
-Vergelijk dit bestand met wat er in de Firebase Console staat en deploy pas na review:
+security rules staan in `firestore.rules` (en default-deny voor ongebruikte Cloud Storage
+in `storage.rules`), gekoppeld via `firebase.json` zodat deploys reproduceerbaar zijn:
 
 ```bash
 firebase deploy --only firestore:rules
+# Indien Firebase Storage is geactiveerd op het project:
+firebase deploy --only firestore:rules,storage
 ```
 
-Kern van de rules: profielen zijn alleen door de eigenaar te schrijven, vriendverzoeken
-alleen door de afzender aan te maken en door de ontvanger te accepteren, en een gedeeld
-schema kan alleen door de publicerende gebruiker (`ownerUid`) overschreven worden.
+Kern van de rules:
+- **Geen collectie-scraping:** `allow list: if false` op `users`, `friendCodes` en `shared_plans`.
+- **Minimale PII:** `users/{uid}` bevat geen e-mailadres en is alleen leesbaar door de eigenaar en wederzijds geaccepteerde vrienden.
+- **Geïsoleerde friendCode-lookup:** Vrienden opzoeken gebeurt via `friendCodes/{code}` met directe `get` op de exacte 60-bits code (`GF-XXXX-XXXX-XXXX`).
+- **Atomaire vriendschappen:** Een vriend-document kan uitsluitend aangemaakt worden in een `WriteBatch` die tegelijk een bestaand openstaand verzoek (`friendRequests/{fromUid}_{toUid}`) accepteert en opruimt.
+- **Anonieme sessies geïsoleerd:** Anonieme auth-sessies (voor delen zonder Google-login) hebben alleen schrijfrechten voor hun eigen `shared_plans` en géén toegang tot het vriendensysteem.
+
+Aanvullende hardening in Firebase / Google Cloud Console:
+- Beperk de publieke Firebase API key met **HTTP referrer restrictions** (eigen domein) en **API restrictions**.
+- Activeer een **Firestore TTL policy** op collectie `shared_plans`, veld `expiresAt`.
+- Overweeg **Firebase App Check (reCAPTCHA v3)** en GCP billing/budget alerts.
 
 ## 🚀 Live Zetten (GitHub Pages)
 
