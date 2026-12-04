@@ -19,7 +19,7 @@ describe('service worker en registratie', () => {
         expect(sw).toContain("e.request.mode === 'navigate'");
         expect(sw).toContain("caches.match('./index.html')");
         expect(sw).toContain('Response.error()');
-        expect(sw).toMatch(/CACHE_NAME = 'go-fitness-cache-v2[3-9]'/);
+        expect(sw).toMatch(/CACHE_NAME = 'go-fitness-cache-v(2[3-9]|[3-9]\d|\d{3,})'/);
     });
 
     it('index.html herlaadt niet meer automatisch bij controllerchange', () => {

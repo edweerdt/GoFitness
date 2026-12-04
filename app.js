@@ -11152,6 +11152,10 @@ GOFITNESS SCHEMA v2.0 JSON STRUCTUUR:
                 }
             }
             const ownerUid = (currentUser && currentUser.uid) ? currentUser.uid : null;
+            if (auth && !ownerUid) {
+                console.warn('Geen Firebase Auth sessie beschikbaar voor schema-publicatie.');
+                return null;
+            }
 
             const cleaned = this.cleanPlanForSharing(plan);
             const jsonStr = JSON.stringify(cleaned);
@@ -11160,9 +11164,22 @@ GOFITNESS SCHEMA v2.0 JSON STRUCTUUR:
                 return null;
             }
 
-            const hasOwnCode = plan.shareCode && typeof plan.shareCode === 'string' && plan.shareCode.startsWith('GF-');
+            let hasOwnCode = Boolean(plan.shareCode && typeof plan.shareCode === 'string' && /^GF-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(plan.shareCode));
             let code = hasOwnCode ? plan.shareCode : this.generateShortShareCode();
             let docRef = db.collection('shared_plans').doc(code);
+            if (hasOwnCode && typeof docRef.get === 'function') {
+                // Als de bestaande code door een andere sessie/uid is gepubliceerd (bijv. na herlogin),
+                // genereer een nieuwe code i.p.v. te falen op ownerUid-restrictie.
+                const existingSnap = await docRef.get().catch(() => null);
+                if (existingSnap && existingSnap.exists) {
+                    const existingData = existingSnap.data();
+                    if (existingData && existingData.ownerUid && ownerUid && existingData.ownerUid !== ownerUid) {
+                        hasOwnCode = false;
+                        code = this.generateShortShareCode();
+                        docRef = db.collection('shared_plans').doc(code);
+                    }
+                }
+            }
             if (!hasOwnCode) {
                 // Nooit een bestaande deelcode van iemand anders overschrijven
                 for (let attempt = 0; attempt < 5; attempt++) {
@@ -11178,7 +11195,7 @@ GOFITNESS SCHEMA v2.0 JSON STRUCTUUR:
 
             const payload = {
                 plan: cleaned,
-                name: (plan.name || 'Schema').slice(0, 100),
+                name: (String(plan.name || '').trim() || 'Schema').slice(0, 100),
                 ownerUid: ownerUid || null,
                 createdAt: (typeof firebase !== 'undefined' && firebase.firestore && firebase.firestore.FieldValue)
                     ? firebase.firestore.FieldValue.serverTimestamp()
@@ -12474,7 +12491,7 @@ GOFITNESS SCHEMA v2.0 JSON STRUCTUUR:
     // zodat vrienden geen verwijderde of verouderde PR's blijven zien.
     pushFriendStats() {
         if (typeof FriendsManager === 'undefined' || !FriendsManager || typeof FriendsManager.pushStats !== 'function') return;
-        if (!FriendsManager.user) return;
+        if (!FriendsManager.user || FriendsManager.user.isAnonymous) return;
         const logs = (typeof store !== 'undefined' && Array.isArray(store.logs)) ? store.logs : [];
         const signature = logs.length + ':' + logs.map(l => (l && l.id) + '@' + ((l && l.updatedAt) || '')).join('|');
         if (signature === this._lastPushedStatsSignature) return;
@@ -12516,7 +12533,7 @@ GOFITNESS SCHEMA v2.0 JSON STRUCTUUR:
         const container = document.getElementById('friends-container');
         if (!container) return;
 
-        if (typeof FriendsManager === 'undefined' || !FriendsManager.user) {
+        if (typeof FriendsManager === 'undefined' || !FriendsManager.user || FriendsManager.user.isAnonymous) {
             container.innerHTML = `
                 <div class="glass-panel text-center" style="padding:32px 20px;">
                     <div class="stat-icon-wrapper text-accent" style="margin:0 auto 16px auto; width:64px; height:64px; border-radius:50%; display:grid; place-items:center;">

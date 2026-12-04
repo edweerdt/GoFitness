@@ -1,6 +1,8 @@
 // friends.js — Vriendensysteem & Spiergroep Statistieken via Firebase
 // Beheert inloggen, vriendverzoeken, vriendenlijst en het uitwisselen van spiergroep-maxima.
 
+const FRIEND_CODE_REGEX = /^GF-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
+
 const FriendsManager = {
     user: null,
     userProfile: null,
@@ -12,6 +14,30 @@ const FriendsManager = {
     app: null,
     unsubscribers: [],
 
+    // Alleen echte (niet-anonieme) accounts mogen het vriendensysteem gebruiken.
+    // Anonieme sessies zijn uitsluitend bedoeld voor het delen van schema's.
+    isSignedInUser(user = this.user) {
+        return Boolean(user && !user.isAnonymous);
+    },
+
+    _serverTimestamp() {
+        return (typeof firebase !== 'undefined' && firebase.firestore && firebase.firestore.FieldValue)
+            ? firebase.firestore.FieldValue.serverTimestamp()
+            : new Date().toISOString();
+    },
+
+    _sanitizePhotoUrl(url) {
+        const clean = typeof url === 'string' ? url.trim() : '';
+        return clean.startsWith('https://') ? clean.slice(0, 500) : '';
+    },
+
+    _notifyError(message, err) {
+        if (err) console.error(message, err);
+        if (this.app && typeof this.app.showToast === 'function') {
+            this.app.showToast(message, 'error');
+        }
+    },
+
     init(deps) {
         this.store = deps.store;
         this.app = deps.app;
@@ -20,8 +46,8 @@ const FriendsManager = {
         if (!auth) return;
 
         auth.onAuthStateChanged(async (user) => {
-            this.user = user;
-            if (user) {
+            if (this.isSignedInUser(user)) {
+                this.user = user;
                 try {
                     await this.ensureUserProfile();
                     await this.pushStats();
@@ -31,6 +57,7 @@ const FriendsManager = {
                     console.error("Fout bij laden Firebase profiel:", e);
                 }
             } else {
+                this.user = null;
                 this.cleanup();
             }
             if (this.app && this.app.currentView === 'friends') {
@@ -82,9 +109,36 @@ const FriendsManager = {
         return `GF-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
     },
 
+    // Houdt de losse `friendCodes/{code}` opzoek-index in sync zodat `users`
+    // nooit doorzoekbaar hoeft te zijn (allow list: if false).
+    async syncFriendCodeIndex(friendCode, oldFriendCode = null) {
+        const db = getDb();
+        if (!db || !this.isSignedInUser() || !friendCode || !FRIEND_CODE_REGEX.test(friendCode)) return;
+
+        const displayName = ((this.userProfile && this.userProfile.displayName) || this.user.displayName || 'Sporter').slice(0, 80);
+        const photoURL = this._sanitizePhotoUrl((this.userProfile && this.userProfile.photoURL) || this.user.photoURL);
+
+        await db.collection('friendCodes').doc(friendCode).set({
+            uid: this.user.uid,
+            displayName: displayName,
+            photoURL: photoURL,
+            updatedAt: this._serverTimestamp()
+        });
+
+        if (oldFriendCode && oldFriendCode !== friendCode && FRIEND_CODE_REGEX.test(oldFriendCode)) {
+            try {
+                const oldRef = db.collection('friendCodes').doc(oldFriendCode);
+                const oldSnap = await oldRef.get();
+                if (oldSnap && oldSnap.exists && oldSnap.data() && oldSnap.data().uid === this.user.uid) {
+                    await oldRef.delete();
+                }
+            } catch (e) { /* oude index-entry bestond mogelijk niet */ }
+        }
+    },
+
     async ensureUserProfile() {
         const db = getDb();
-        if (!db || !this.user) return;
+        if (!db || !this.isSignedInUser()) return;
 
         const userRef = db.collection('users').doc(this.user.uid);
         const doc = await userRef.get();
@@ -93,31 +147,43 @@ const FriendsManager = {
             const friendCode = this.generateFriendCode();
             const newProfile = {
                 uid: this.user.uid,
-                displayName: this.user.displayName || 'Sporter',
-                email: this.user.email || '',
-                photoURL: this.user.photoURL || '',
+                displayName: (this.user.displayName || 'Sporter').slice(0, 80),
+                photoURL: this._sanitizePhotoUrl(this.user.photoURL),
                 friendCode: friendCode,
-                createdAt: firebase.firestore.FieldValue.serverTimestamp(),
-                lastActive: firebase.firestore.FieldValue.serverTimestamp()
+                createdAt: this._serverTimestamp(),
+                lastActive: this._serverTimestamp()
             };
             await userRef.set(newProfile, { merge: true });
             this.userProfile = newProfile;
+            await this.syncFriendCodeIndex(friendCode);
         } else {
             this.userProfile = doc.data();
+            const updates = { lastActive: this._serverTimestamp() };
+            let oldFriendCode = null;
+
             // Zorg dat friendCode altijd de nieuwe lange cryptografische variant gebruikt (GF-XXXX-YYYY-ZZZZ)
-            if (!this.userProfile.friendCode || !this.userProfile.friendCode.startsWith('GF-') || this.userProfile.friendCode.length < 15) {
+            if (!this.userProfile.friendCode || !FRIEND_CODE_REGEX.test(this.userProfile.friendCode)) {
+                oldFriendCode = this.userProfile.friendCode || null;
                 const newFriendCode = this.generateFriendCode();
-                await userRef.update({ friendCode: newFriendCode });
+                updates.friendCode = newFriendCode;
                 this.userProfile.friendCode = newFriendCode;
             }
-            await userRef.update({ lastActive: firebase.firestore.FieldValue.serverTimestamp() });
+
+            // Ruim eventueel legacy email-veld direct op uit Firestore (PII minimalisatie)
+            if ('email' in this.userProfile && typeof firebase !== 'undefined' && firebase.firestore && firebase.firestore.FieldValue && typeof firebase.firestore.FieldValue.delete === 'function') {
+                updates.email = firebase.firestore.FieldValue.delete();
+                delete this.userProfile.email;
+            }
+
+            await userRef.update(updates);
+            await this.syncFriendCodeIndex(this.userProfile.friendCode, oldFriendCode);
         }
     },
 
     // Berekent per-oefening maxima per spiergroep en pusht naar Firestore
     async pushStats() {
         const db = getDb();
-        if (!db || !this.user || !this.app) return;
+        if (!db || !this.isSignedInUser() || !this.app) return;
 
         const exercisesByGroup = this.app.calculateExerciseMaxesByMuscleGroup();
         const totalWorkouts = this.store.logs ? this.store.logs.length : 0;
@@ -138,7 +204,7 @@ const FriendsManager = {
 
         await db.collection('users').doc(this.user.uid).update({
             stats: statsData,
-            lastActive: firebase.firestore.FieldValue.serverTimestamp()
+            lastActive: this._serverTimestamp()
         });
 
         if (this.userProfile) {
@@ -146,11 +212,10 @@ const FriendsManager = {
         }
     },
 
-
     // Luister naar binnenkomende vriendverzoeken
     listenToRequests() {
         const db = getDb();
-        if (!db || !this.user) return;
+        if (!db || !this.isSignedInUser()) return;
 
         const unsub = db.collection('friendRequests')
             .where('toUid', '==', this.user.uid)
@@ -171,14 +236,14 @@ const FriendsManager = {
     // Luister naar de vriendenlijst van de gebruiker
     listenToFriends() {
         const db = getDb();
-        if (!db || !this.user) return;
+        if (!db || !this.isSignedInUser()) return;
 
         const unsub = db.collection('users').doc(this.user.uid).collection('friends')
             .onSnapshot(async snapshot => {
                 const friendDocs = [];
                 snapshot.forEach(doc => friendDocs.push({ uid: doc.id, ...doc.data() }));
 
-                // Voor elke vriend het publieke profiel (met de meest recente stats) ophalen
+                // Voor elke geaccepteerde vriend het profiel (met de meest recente stats) ophalen
                 const friendsWithStats = await Promise.all(friendDocs.map(async f => {
                     try {
                         const userDoc = await db.collection('users').doc(f.uid).get();
@@ -215,7 +280,7 @@ const FriendsManager = {
     // Stuur een vriendverzoek via een vrienden-code
     async sendFriendRequest(friendCodeInput) {
         const db = getDb();
-        if (!db || !this.user) throw new Error("Je moet ingelogd zijn.");
+        if (!db || !this.isSignedInUser()) throw new Error("Je moet ingelogd zijn met Google.");
 
         const rawInput = (friendCodeInput || '').trim().toUpperCase();
         if (!rawInput) throw new Error("Vul een geldige vrienden-code in.");
@@ -230,113 +295,167 @@ const FriendsManager = {
             targetCode = `GF-${cleanChars.slice(0,4)}-${cleanChars.slice(4,8)}-${cleanChars.slice(8,12)}`;
         }
 
+        if (!FRIEND_CODE_REGEX.test(targetCode)) {
+            throw new Error("Ongeldige vrienden-code. Gebruik het formaat GF-XXXX-XXXX-XXXX.");
+        }
+
         if (this.userProfile && (this.userProfile.friendCode === targetCode || this.userProfile.friendCode === rawInput)) {
             throw new Error("Je kunt niet jezelf als vriend toevoegen.");
         }
 
-        // Zoek gebruiker met deze friendCode (zoek op geformatteerd én raw)
-        let query = await db.collection('users').where('friendCode', '==', targetCode).limit(1).get();
-        if (query.empty) {
-            query = await db.collection('users').where('friendCode', '==', rawInput).limit(1).get();
-        }
-        if (query.empty) {
+        // Directe lookup op exacte code via `friendCodes`-index (nooit de hele `users`-collectie bevragen)
+        const codeDoc = await db.collection('friendCodes').doc(targetCode).get();
+        if (!codeDoc.exists) {
             throw new Error(`Geen gebruiker gevonden met code '${targetCode}'. Controleer de code.`);
         }
 
-        const targetUserDoc = query.docs[0];
-        const targetUser = targetUserDoc.data();
+        const targetUser = codeDoc.data();
+        if (!targetUser || !targetUser.uid) {
+            throw new Error(`Geen gebruiker gevonden met code '${targetCode}'. Controleer de code.`);
+        }
+
+        if (targetUser.uid === this.user.uid) {
+            throw new Error("Je kunt niet jezelf als vriend toevoegen.");
+        }
+
+        const targetName = (targetUser.displayName || 'Sporter').slice(0, 80);
 
         // Controleer of jullie al vrienden zijn
         const existingFriendDoc = await db.collection('users').doc(this.user.uid).collection('friends').doc(targetUser.uid).get();
         if (existingFriendDoc.exists) {
-            throw new Error(`Je bent al vrienden met ${targetUser.displayName}.`);
+            throw new Error(`Je bent al vrienden met ${targetName}.`);
         }
 
-        // Controleer of er al een openstaand verzoek is
-        const pendingQuery = await db.collection('friendRequests')
-            .where('fromUid', '==', this.user.uid)
-            .where('toUid', '==', targetUser.uid)
-            .where('status', '==', 'pending')
-            .limit(1).get();
-
-        if (!pendingQuery.empty) {
-            throw new Error(`Er loopt al een verzoek naar ${targetUser.displayName}.`);
+        // Deterministisch requestId `{fromUid}_{toUid}` voorkomt duplicaten en maakt
+        // server-side validatie bij het accepteren van de vriendschap mogelijk.
+        const requestId = `${this.user.uid}_${targetUser.uid}`;
+        const reqRef = db.collection('friendRequests').doc(requestId);
+        const existingReqDoc = await reqRef.get();
+        if (existingReqDoc.exists) {
+            const existingData = existingReqDoc.data();
+            if (existingData && existingData.status === 'pending') {
+                throw new Error(`Er loopt al een verzoek naar ${targetName}.`);
+            }
+            // Ruim eventueel verouderd (bijv. eerder geaccepteerd) document op vóór heraanmaak
+            await reqRef.delete();
         }
 
-        // Maak het verzoek aan
-        await db.collection('friendRequests').add({
+        // Controleer of de andere partij al een openstaand verzoek naar jou heeft gestuurd
+        const reverseReqDoc = await db.collection('friendRequests').doc(`${targetUser.uid}_${this.user.uid}`).get();
+        if (reverseReqDoc.exists && reverseReqDoc.data() && reverseReqDoc.data().status === 'pending') {
+            throw new Error(`${targetName} heeft jou al een vriendverzoek gestuurd. Accepteer het verzoek hierboven.`);
+        }
+
+        const myName = ((this.userProfile && this.userProfile.displayName) || this.user.displayName || 'Sporter').slice(0, 80);
+        const myPhoto = this._sanitizePhotoUrl((this.userProfile && this.userProfile.photoURL) || this.user.photoURL);
+        const myFriendCode = ((this.userProfile && this.userProfile.friendCode) || '').slice(0, 32);
+
+        await reqRef.set({
             fromUid: this.user.uid,
-            fromName: this.userProfile ? this.userProfile.displayName : (this.user.displayName || 'Sporter'),
-            fromPhoto: this.user.photoURL || '',
+            fromName: myName,
+            fromPhoto: myPhoto,
+            fromFriendCode: myFriendCode,
             toUid: targetUser.uid,
-            toName: targetUser.displayName,
+            toName: targetName,
             status: 'pending',
-            createdAt: firebase.firestore.FieldValue.serverTimestamp()
+            createdAt: this._serverTimestamp()
         });
 
-        return targetUser.displayName;
+        return targetName;
     },
 
-    // Accepteer een vriendverzoek
+    // Accepteer een vriendverzoek atomair via een WriteBatch
     async acceptFriendRequest(requestId) {
         const db = getDb();
-        if (!db || !this.user) return;
+        if (!db || !this.isSignedInUser() || !requestId) return;
 
-        const reqRef = db.collection('friendRequests').doc(requestId);
-        const reqDoc = await reqRef.get();
-        if (!reqDoc.exists) return;
+        try {
+            const reqRef = db.collection('friendRequests').doc(requestId);
+            const reqDoc = await reqRef.get();
+            if (!reqDoc.exists) return;
 
-        const reqData = reqDoc.data();
-        const fromUid = reqData.fromUid;
+            const reqData = reqDoc.data();
+            const fromUid = reqData && reqData.fromUid;
+            if (!fromUid || reqData.toUid !== this.user.uid || reqData.status !== 'pending') return;
 
-        // Haal profielen op van beide gebruikers
-        const fromUserDoc = await db.collection('users').doc(fromUid).get();
-        const fromUserData = fromUserDoc.exists ? fromUserDoc.data() : { displayName: reqData.fromName };
+            const expectedRequestId = `${fromUid}_${this.user.uid}`;
+            if (requestId !== expectedRequestId) {
+                this._notifyError('Dit oude vriendverzoek is verlopen. Vraag je vriend om opnieuw een verzoek te sturen.');
+                return;
+            }
 
-        // 1. Maak vriendschap in eigen collectie
-        await db.collection('users').doc(this.user.uid).collection('friends').doc(fromUid).set({
-            uid: fromUid,
-            displayName: fromUserData.displayName || 'Vriend',
-            photoURL: fromUserData.photoURL || '',
-            friendCode: fromUserData.friendCode || '',
-            since: firebase.firestore.FieldValue.serverTimestamp()
-        });
+            const since = this._serverTimestamp();
+            const myFriendRef = db.collection('users').doc(this.user.uid).collection('friends').doc(fromUid);
+            const theirFriendRef = db.collection('users').doc(fromUid).collection('friends').doc(this.user.uid);
 
-        // 2. Maak vriendschap in de collectie van de afzender
-        await db.collection('users').doc(fromUid).collection('friends').doc(this.user.uid).set({
-            uid: this.user.uid,
-            displayName: this.userProfile ? this.userProfile.displayName : (this.user.displayName || 'Vriend'),
-            photoURL: this.user.photoURL || '',
-            friendCode: this.userProfile ? this.userProfile.friendCode : '',
-            since: firebase.firestore.FieldValue.serverTimestamp()
-        });
+            const myFriendData = {
+                uid: fromUid,
+                displayName: (reqData.fromName || 'Vriend').slice(0, 80),
+                photoURL: this._sanitizePhotoUrl(reqData.fromPhoto),
+                friendCode: (reqData.fromFriendCode || '').slice(0, 32),
+                since: since
+            };
+            const theirFriendData = {
+                uid: this.user.uid,
+                displayName: ((this.userProfile && this.userProfile.displayName) || this.user.displayName || 'Vriend').slice(0, 80),
+                photoURL: this._sanitizePhotoUrl((this.userProfile && this.userProfile.photoURL) || this.user.photoURL),
+                friendCode: ((this.userProfile && this.userProfile.friendCode) || '').slice(0, 32),
+                since: since
+            };
 
-        // 3. Verzoek bijwerken naar accepted
-        await reqRef.update({ status: 'accepted' });
+            // Atomair: beide vriendschapsdocumenten aanmaken + verzoek verwijderen in één batch,
+            // zodat Firestore rules kunnen afdwingen dat alleen een bestaand pending verzoek
+            // mag worden omgezet in een wederzijdse vriendschap.
+            const batch = db.batch();
+            batch.set(myFriendRef, myFriendData);
+            batch.set(theirFriendRef, theirFriendData);
+            batch.delete(reqRef);
+            await batch.commit();
+        } catch (e) {
+            this._notifyError('Kon vriendverzoek niet accepteren. Probeer het opnieuw.', e);
+        }
     },
 
     // Weiger een vriendverzoek
     async rejectFriendRequest(requestId) {
         const db = getDb();
-        if (!db) return;
-        await db.collection('friendRequests').doc(requestId).delete();
+        if (!db || !this.isSignedInUser() || !requestId) return;
+        try {
+            await db.collection('friendRequests').doc(requestId).delete();
+        } catch (e) {
+            this._notifyError('Kon vriendverzoek niet weigeren. Probeer het opnieuw.', e);
+        }
     },
 
-    // Verwijdereen vriend
+    // Verwijder een vriend (wederzijds)
     async removeFriend(friendUid) {
         const db = getDb();
-        if (!db || !this.user) return;
+        if (!db || !this.isSignedInUser() || !friendUid) return;
 
-        await db.collection('users').doc(this.user.uid).collection('friends').doc(friendUid).delete();
-        await db.collection('users').doc(friendUid).collection('friends').doc(this.user.uid).delete();
+        try {
+            const myFriendRef = db.collection('users').doc(this.user.uid).collection('friends').doc(friendUid);
+            const theirFriendRef = db.collection('users').doc(friendUid).collection('friends').doc(this.user.uid);
 
-        if (this.selectedFriendUid === friendUid) {
-            this.selectedFriendUid = this.friends.length > 0 ? this.friends[0].uid : null;
+            if (typeof db.batch === 'function') {
+                const batch = db.batch();
+                batch.delete(myFriendRef);
+                batch.delete(theirFriendRef);
+                await batch.commit();
+            } else {
+                await myFriendRef.delete();
+                await theirFriendRef.delete();
+            }
+
+            if (this.selectedFriendUid === friendUid) {
+                this.selectedFriendUid = this.friends.length > 0 ? this.friends[0].uid : null;
+            }
+        } catch (e) {
+            this._notifyError('Kon vriend niet verwijderen. Probeer het opnieuw.', e);
         }
     }
 };
 
 // Export voor testen (Node/jest); in de browser is FriendsManager een top-level binding
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { FriendsManager };
+    module.exports = { FriendsManager, FRIEND_CODE_REGEX };
 }

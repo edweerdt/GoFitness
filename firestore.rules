@@ -1,18 +1,22 @@
 rules_version = '2';
 
-// VOORSTEL: Firestore security rules voor GoFitness.
+// Firestore Security Rules voor GoFitness (GOF-73).
 //
-// Deze rules stonden niet in de repo; de autorisatie van users, friendRequests en
-// shared_plans was daardoor niet reviewbaar of reproduceerbaar. Dit bestand is
-// afgeleid van het gebruik in friends.js en app.js (publishPlanToCloud /
-// fetchPlanFromCloud). Vergelijk met de rules die nu in de Firebase Console
-// staan en deploy pas na review:
-//
+// Deploy na review met:
 //   firebase deploy --only firestore:rules
 //
-// Bekende beperking: users/{uid} bevat ook `email`, en vrienden lezen het hele
-// document (friends.js listenToFriends). Een nette scheiding vraagt een apart
-// publiek profiel-document; dat is een vervolgstap.
+// Kernprincipes:
+// - Default-deny op alle niet-gematchte paden.
+// - Geen collectie-listing (`allow list: if false`) op users, friendCodes en shared_plans.
+// - Anonieme auth-sessies (gebruikt voor schema-delen) hebben GEEN toegang tot
+//   het vriendensysteem (users, friends, friendCodes, friendRequests).
+// - Gebruikersprofielen bevatten geen `email` en zijn alleen leesbaar door de
+//   eigenaar en wederzijds geaccepteerde vrienden.
+// - Vrienden opzoeken loopt via `friendCodes/{code}` (alleen directe `get` op
+//   exacte 60-bits cryptografische code GF-XXXX-XXXX-XXXX; 1-op-1 gekoppeld aan
+//   de actieve `friendCode` in `users/{uid}`).
+// - Vriendschappen kunnen alleen atomair (WriteBatch) ontstaan bij het accepteren
+//   van een bestaand, openstaand vriendverzoek (`friendRequests/{fromUid}_{toUid}`).
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -21,63 +25,248 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isSelf(uid) {
-      return signedIn() && request.auth.uid == uid;
+    // Alleen echte (niet-anonieme) accounts, bijv. Google Sign-In.
+    // Anonieme sessies zijn uitsluitend bedoeld voor het delen van schema's.
+    function isAuthenticatedUser() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
     }
 
-    // Gebruikersprofielen: lezen door ingelogde gebruikers (nodig voor het
-    // opzoeken op friendCode en voor vriendenprofielen), schrijven alleen zelf.
+    function isSelf(uid) {
+      return isAuthenticatedUser() && request.auth.uid == uid;
+    }
+
+    function isFriendOf(uid) {
+      return isAuthenticatedUser()
+        && exists(/databases/$(database)/documents/users/$(uid)/friends/$(request.auth.uid));
+    }
+
+    function validOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function validOptionalHttpsUrl(data, field, maxLen) {
+      return !(field in data)
+        || (data[field] is string
+            && data[field].size() <= maxLen
+            && (data[field] == '' || data[field].matches('^https://.*')));
+    }
+
+    function validFriendCodeFormat(code) {
+      return code is string && code.matches('^GF-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$');
+    }
+
+    function ownsActiveFriendCode(code) {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      return exists(userPath) && get(userPath).data.friendCode == code;
+    }
+
+    function validUserStats(data) {
+      return !('stats' in data)
+        || (data.stats is map
+            && data.stats.keys().hasOnly([
+              'lastUpdated', 'totalWorkouts', 'weekStreak', 'muscleGroups'
+            ]));
+    }
+
+    function validFriendDoc(data, expectedUid) {
+      return data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'friendCode', 'since'])
+        && data.uid == expectedUid
+        && data.displayName is string
+        && data.displayName.size() <= 80
+        && validOptionalHttpsUrl(data, 'photoURL', 500)
+        && validOptionalString(data, 'friendCode', 32);
+    }
+
+    // Verifieert dat receiverUid een bestaand pending verzoek van senderUid
+    // atomair accepteert (verzoek wordt in dezelfde WriteBatch verwijderd en
+    // beide vriendschapsdocumenten bestaan na de batch).
+    function isAcceptingPendingRequest(senderUid, receiverUid) {
+      let reqId = senderUid + '_' + receiverUid;
+      let reqPath = /databases/$(database)/documents/friendRequests/$(reqId);
+      let receiverFriendPath = /databases/$(database)/documents/users/$(receiverUid)/friends/$(senderUid);
+      let senderFriendPath = /databases/$(database)/documents/users/$(senderUid)/friends/$(receiverUid);
+      return isAuthenticatedUser()
+        && request.auth.uid == receiverUid
+        && senderUid != receiverUid
+        && exists(reqPath)
+        && get(reqPath).data.fromUid == senderUid
+        && get(reqPath).data.toUid == receiverUid
+        && get(reqPath).data.status == 'pending'
+        && !existsAfter(reqPath)
+        && existsAfter(receiverFriendPath)
+        && existsAfter(senderFriendPath);
+    }
+
+    // Controleert zonder regex/split of requestId start met `{uid}_` of eindigt op `_{uid}`,
+    // zodat ook UID's met underscores veilig ondersteund blijven.
+    function isRequestParticipantById(requestId) {
+      let uidLen = request.auth.uid.size();
+      return requestId.size() > uidLen + 1
+        && (requestId[0 : uidLen + 1] == request.auth.uid + '_'
+            || requestId[requestId.size() - uidLen - 1 : requestId.size()] == '_' + request.auth.uid);
+    }
+
+    function validSharedPlanPayload(data) {
+      return data.ownerUid == request.auth.uid
+        && data.keys().hasOnly(['plan', 'name', 'ownerUid', 'createdAt', 'expiresAt'])
+        && data.plan is map
+        && data.plan.size() > 0
+        && data.plan.size() <= 50
+        && data.name is string
+        && data.name.size() > 0
+        && data.name.size() <= 120
+        && data.createdAt is timestamp
+        && data.expiresAt is timestamp
+        && data.expiresAt > request.time
+        && data.expiresAt <= request.time + duration.value(31, 'd');
+    }
+
+    // Gebruikersprofielen: NOOIT doorzoekbaar (list: false), alleen leesbaar
+    // door eigenaar en wederzijds geaccepteerde vrienden. Geen email toegestaan.
     match /users/{uid} {
-      allow read: if signedIn();
-      allow create: if isSelf(uid) && request.resource.data.uid == uid;
-      allow update: if isSelf(uid) && request.resource.data.uid == resource.data.uid;
+      allow get: if isSelf(uid) || isFriendOf(uid);
+      allow list: if false;
+
+      allow create: if isSelf(uid)
+        && request.resource.data.uid == uid
+        && !('email' in request.resource.data)
+        && request.resource.data.keys().hasOnly([
+          'uid', 'displayName', 'photoURL', 'friendCode', 'stats', 'createdAt', 'lastActive'
+        ])
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() <= 80
+        && validOptionalHttpsUrl(request.resource.data, 'photoURL', 500)
+        && validFriendCodeFormat(request.resource.data.friendCode)
+        && validUserStats(request.resource.data);
+
+      // Update: geen email toevoegen of wijzigen; een bestaand legacy email-veld
+      // mag wel worden verwijderd (FieldValue.delete()).
+      allow update: if isSelf(uid)
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'displayName', 'photoURL', 'friendCode', 'stats', 'lastActive', 'email'
+        ])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['email'])
+            || !('email' in request.resource.data))
+        && validOptionalString(request.resource.data, 'displayName', 80)
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['photoURL'])
+            || validOptionalHttpsUrl(request.resource.data, 'photoURL', 500))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['friendCode'])
+            || validFriendCodeFormat(request.resource.data.friendCode))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['stats'])
+            || validUserStats(request.resource.data));
+
       allow delete: if isSelf(uid);
 
-      // Vriendenlijst: eigenaar mag alles; de andere partij mag alleen zijn
-      // eigen document toevoegen of verwijderen (accept / removeFriend doen dat
-      // aan beide kanten).
+      // Vriendenlijst: lezen alleen zelf; aanmaken uitsluitend bij atomaire
+      // acceptatie van een bestaand pending vriendverzoek; updates geblokkeerd
+      // (least privilege); verwijderen door eigenaar of vriend (wederzijds).
       match /friends/{friendUid} {
         allow read: if isSelf(uid);
-        allow create, delete: if isSelf(uid) || isSelf(friendUid);
-        allow update: if isSelf(uid);
+        allow create: if validFriendDoc(request.resource.data, friendUid)
+          && (
+            (isSelf(uid) && isAcceptingPendingRequest(friendUid, uid))
+            || (isSelf(friendUid) && isAcceptingPendingRequest(uid, friendUid))
+          );
+        allow update: if false;
+        allow delete: if isSelf(uid) || isSelf(friendUid);
       }
     }
 
-    // Vriendverzoeken: aanmaken alleen als afzender, lezen door beide partijen,
-    // status wijzigen alleen door de ontvanger, verwijderen door beide.
+    // Opzoek-index voor vriendencodes: alleen directe `get` op exacte code,
+    // nooit oplijsten. Bevat uitsluitend minimale profielvelden (geen email/stats)
+    // en is 1-op-1 gebonden aan de actieve `friendCode` van `users/{uid}`.
+    match /friendCodes/{code} {
+      allow get: if isAuthenticatedUser();
+      allow list: if false;
+
+      allow create: if isAuthenticatedUser()
+        && validFriendCodeFormat(code)
+        && ownsActiveFriendCode(code)
+        && !exists(/databases/$(database)/documents/friendCodes/$(code))
+        && request.resource.data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'updatedAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() <= 80
+        && validOptionalHttpsUrl(request.resource.data, 'photoURL', 500);
+
+      allow update: if isAuthenticatedUser()
+        && validFriendCodeFormat(code)
+        && ownsActiveFriendCode(code)
+        && resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'updatedAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() <= 80
+        && validOptionalHttpsUrl(request.resource.data, 'photoURL', 500);
+
+      allow delete: if isAuthenticatedUser()
+        && resource.data.uid == request.auth.uid;
+    }
+
+    // Vriendverzoeken met deterministisch ID `{fromUid}_{toUid}`:
+    // alleen echte gebruikers, lezen alleen door afzender/ontvanger.
     match /friendRequests/{requestId} {
-      allow read: if signedIn()
+      allow get: if isAuthenticatedUser()
+        && (resource != null
+            ? (resource.data.toUid == request.auth.uid || resource.data.fromUid == request.auth.uid)
+            : isRequestParticipantById(requestId));
+
+      allow list: if isAuthenticatedUser()
         && (resource.data.toUid == request.auth.uid || resource.data.fromUid == request.auth.uid);
-      allow create: if signedIn()
+
+      allow create: if isAuthenticatedUser()
+        && request.resource.data.keys().hasOnly([
+          'fromUid', 'fromName', 'fromPhoto', 'fromFriendCode',
+          'toUid', 'toName', 'status', 'createdAt'
+        ])
         && request.resource.data.fromUid == request.auth.uid
-        && request.resource.data.status == 'pending'
         && request.resource.data.toUid is string
-        && request.resource.data.toUid != request.auth.uid;
-      allow update: if signedIn()
+        && request.resource.data.toUid.size() > 0
+        && request.resource.data.toUid.size() <= 128
+        && request.resource.data.toUid != request.auth.uid
+        && requestId == request.auth.uid + '_' + request.resource.data.toUid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.fromName is string
+        && request.resource.data.fromName.size() <= 80
+        && request.resource.data.toName is string
+        && request.resource.data.toName.size() <= 80
+        && validOptionalHttpsUrl(request.resource.data, 'fromPhoto', 500)
+        && validOptionalString(request.resource.data, 'fromFriendCode', 32);
+
+      allow update: if isAuthenticatedUser()
         && resource.data.toUid == request.auth.uid
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']);
-      allow delete: if signedIn()
+        && resource.data.status == 'pending'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status == 'accepted';
+
+      allow delete: if isAuthenticatedUser()
         && (resource.data.toUid == request.auth.uid || resource.data.fromUid == request.auth.uid);
     }
 
-    // Gedeelde schema's: iedereen met de code mag lezen (deeplinks werken ook
-    // zonder login). Schrijven vereist een Firebase Auth token (Google of Anoniem).
-    // Een bestaande code mag NOOIT door iemand anders overschreven worden (!exists).
-    // Beperkt tot max geldige velden, geldige plan map en optionele TTL (expiresAt).
+    // Gedeelde schema's: directe `get` op exacte code (deeplinks/QR werken ook
+    // zonder login), collectie oplijsten is verboden (`list: false`).
+    // Verlopen documenten (`expiresAt <= request.time`) zijn niet meer leesbaar.
+    // Schrijven vereist een Firebase Auth token (Google of Anoniem) en verplichte
+    // `createdAt` + `expiresAt` TTL (max 31 dagen) op zowel create als update.
     match /shared_plans/{code} {
-      allow read: if true;
+      allow get: if resource == null
+        || !('expiresAt' in resource.data)
+        || (resource.data.expiresAt is timestamp && resource.data.expiresAt > request.time);
+      allow list: if false;
+
       allow create: if signedIn()
+        && code.matches('^GF-[A-Z0-9]{4}-[A-Z0-9]{4}$')
         && !exists(/databases/$(database)/documents/shared_plans/$(code))
-        && request.resource.data.ownerUid == request.auth.uid
-        && request.resource.data.keys().hasOnly(['plan', 'name', 'ownerUid', 'createdAt', 'expiresAt'])
-        && request.resource.data.plan is map
-        && request.resource.data.plan.size() > 0
-        && request.resource.data.name is string
-        && request.resource.data.name.size() <= 120;
+        && validSharedPlanPayload(request.resource.data);
+
       allow update: if signedIn()
         && resource.data.ownerUid == request.auth.uid
-        && request.resource.data.ownerUid == request.auth.uid;
-      allow delete: if signedIn() && resource.data.ownerUid == request.auth.uid;
+        && validSharedPlanPayload(request.resource.data);
+
+      allow delete: if signedIn()
+        && resource.data.ownerUid == request.auth.uid;
     }
 
     match /{document=**} {
