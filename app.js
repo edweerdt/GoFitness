@@ -11152,6 +11152,10 @@ GOFITNESS SCHEMA v2.0 JSON STRUCTUUR:
                 }
             }
             const ownerUid = (currentUser && currentUser.uid) ? currentUser.uid : null;
+            if (auth && !ownerUid) {
+                console.warn('Geen Firebase Auth sessie beschikbaar voor schema-publicatie.');
+                return null;
+            }
 
             const cleaned = this.cleanPlanForSharing(plan);
             const jsonStr = JSON.stringify(cleaned);

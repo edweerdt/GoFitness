@@ -13,7 +13,8 @@ rules_version = '2';
 // - Gebruikersprofielen bevatten geen `email` en zijn alleen leesbaar door de
 //   eigenaar en wederzijds geaccepteerde vrienden.
 // - Vrienden opzoeken loopt via `friendCodes/{code}` (alleen directe `get` op
-//   exacte 60-bits cryptografische code GF-XXXX-XXXX-XXXX).
+//   exacte 60-bits cryptografische code GF-XXXX-XXXX-XXXX; 1-op-1 gekoppeld aan
+//   de actieve `friendCode` in `users/{uid}`).
 // - Vriendschappen kunnen alleen atomair (WriteBatch) ontstaan bij het accepteren
 //   van een bestaand, openstaand vriendverzoek (`friendRequests/{fromUid}_{toUid}`).
 
@@ -44,8 +45,28 @@ service cloud.firestore {
       return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
     }
 
+    function validOptionalHttpsUrl(data, field, maxLen) {
+      return !(field in data)
+        || (data[field] is string
+            && data[field].size() <= maxLen
+            && (data[field] == '' || data[field].matches('^https://.*')));
+    }
+
     function validFriendCodeFormat(code) {
-      return code.matches('^GF-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$');
+      return code is string && code.matches('^GF-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$');
+    }
+
+    function ownsActiveFriendCode(code) {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      return exists(userPath) && get(userPath).data.friendCode == code;
+    }
+
+    function validUserStats(data) {
+      return !('stats' in data)
+        || (data.stats is map
+            && data.stats.keys().hasOnly([
+              'lastUpdated', 'totalWorkouts', 'weekStreak', 'muscleGroups'
+            ]));
     }
 
     function validFriendDoc(data, expectedUid) {
@@ -53,7 +74,7 @@ service cloud.firestore {
         && data.uid == expectedUid
         && data.displayName is string
         && data.displayName.size() <= 80
-        && validOptionalString(data, 'photoURL', 500)
+        && validOptionalHttpsUrl(data, 'photoURL', 500)
         && validOptionalString(data, 'friendCode', 32);
     }
 
@@ -77,10 +98,13 @@ service cloud.firestore {
         && existsAfter(senderFriendPath);
     }
 
+    // Controleert zonder regex/split of requestId start met `{uid}_` of eindigt op `_{uid}`,
+    // zodat ook UID's met underscores veilig ondersteund blijven.
     function isRequestParticipantById(requestId) {
-      let parts = requestId.split('_');
-      return parts.size() == 2
-        && (parts[0] == request.auth.uid || parts[1] == request.auth.uid);
+      let uidLen = request.auth.uid.size();
+      return requestId.size() > uidLen + 1
+        && (requestId[0 : uidLen + 1] == request.auth.uid + '_'
+            || requestId[requestId.size() - uidLen - 1 : requestId.size()] == '_' + request.auth.uid);
     }
 
     function validSharedPlanPayload(data) {
@@ -92,9 +116,10 @@ service cloud.firestore {
         && data.name is string
         && data.name.size() > 0
         && data.name.size() <= 120
-        && (!('expiresAt' in data)
-            || (data.expiresAt is timestamp
-                && data.expiresAt <= request.time + duration.value(31, 'd')));
+        && data.createdAt is timestamp
+        && data.expiresAt is timestamp
+        && data.expiresAt > request.time
+        && data.expiresAt <= request.time + duration.value(31, 'd');
     }
 
     // Gebruikersprofielen: NOOIT doorzoekbaar (list: false), alleen leesbaar
@@ -111,8 +136,9 @@ service cloud.firestore {
         ])
         && request.resource.data.displayName is string
         && request.resource.data.displayName.size() <= 80
-        && validOptionalString(request.resource.data, 'photoURL', 500)
-        && validOptionalString(request.resource.data, 'friendCode', 32);
+        && validOptionalHttpsUrl(request.resource.data, 'photoURL', 500)
+        && validFriendCodeFormat(request.resource.data.friendCode)
+        && validUserStats(request.resource.data);
 
       // Update: geen email toevoegen of wijzigen; een bestaand legacy email-veld
       // mag wel worden verwijderd (FieldValue.delete()).
@@ -124,14 +150,18 @@ service cloud.firestore {
         && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['email'])
             || !('email' in request.resource.data))
         && validOptionalString(request.resource.data, 'displayName', 80)
-        && validOptionalString(request.resource.data, 'photoURL', 500)
-        && validOptionalString(request.resource.data, 'friendCode', 32);
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['photoURL'])
+            || validOptionalHttpsUrl(request.resource.data, 'photoURL', 500))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['friendCode'])
+            || validFriendCodeFormat(request.resource.data.friendCode))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['stats'])
+            || validUserStats(request.resource.data));
 
       allow delete: if isSelf(uid);
 
       // Vriendenlijst: lezen alleen zelf; aanmaken uitsluitend bij atomaire
-      // acceptatie van een bestaand pending vriendverzoek; verwijderen door
-      // eigenaar of door de vriend zelf (wederzijds ontvrienden).
+      // acceptatie van een bestaand pending vriendverzoek; updates geblokkeerd
+      // (least privilege); verwijderen door eigenaar of vriend (wederzijds).
       match /friends/{friendUid} {
         allow read: if isSelf(uid);
         allow create: if validFriendDoc(request.resource.data, friendUid)
@@ -139,34 +169,37 @@ service cloud.firestore {
             (isSelf(uid) && isAcceptingPendingRequest(friendUid, uid))
             || (isSelf(friendUid) && isAcceptingPendingRequest(uid, friendUid))
           );
-        allow update: if isSelf(uid) && validFriendDoc(request.resource.data, friendUid);
+        allow update: if false;
         allow delete: if isSelf(uid) || isSelf(friendUid);
       }
     }
 
     // Opzoek-index voor vriendencodes: alleen directe `get` op exacte code,
-    // nooit oplijsten. Bevat uitsluitend minimale profielvelden (geen email/stats).
+    // nooit oplijsten. Bevat uitsluitend minimale profielvelden (geen email/stats)
+    // en is 1-op-1 gebonden aan de actieve `friendCode` van `users/{uid}`.
     match /friendCodes/{code} {
       allow get: if isAuthenticatedUser();
       allow list: if false;
 
       allow create: if isAuthenticatedUser()
         && validFriendCodeFormat(code)
+        && ownsActiveFriendCode(code)
         && !exists(/databases/$(database)/documents/friendCodes/$(code))
         && request.resource.data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'updatedAt'])
         && request.resource.data.uid == request.auth.uid
         && request.resource.data.displayName is string
         && request.resource.data.displayName.size() <= 80
-        && validOptionalString(request.resource.data, 'photoURL', 500);
+        && validOptionalHttpsUrl(request.resource.data, 'photoURL', 500);
 
       allow update: if isAuthenticatedUser()
         && validFriendCodeFormat(code)
+        && ownsActiveFriendCode(code)
         && resource.data.uid == request.auth.uid
         && request.resource.data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'updatedAt'])
         && request.resource.data.uid == request.auth.uid
         && request.resource.data.displayName is string
         && request.resource.data.displayName.size() <= 80
-        && validOptionalString(request.resource.data, 'photoURL', 500);
+        && validOptionalHttpsUrl(request.resource.data, 'photoURL', 500);
 
       allow delete: if isAuthenticatedUser()
         && resource.data.uid == request.auth.uid;
@@ -199,7 +232,7 @@ service cloud.firestore {
         && request.resource.data.fromName.size() <= 80
         && request.resource.data.toName is string
         && request.resource.data.toName.size() <= 80
-        && validOptionalString(request.resource.data, 'fromPhoto', 500)
+        && validOptionalHttpsUrl(request.resource.data, 'fromPhoto', 500)
         && validOptionalString(request.resource.data, 'fromFriendCode', 32);
 
       allow update: if isAuthenticatedUser()
@@ -215,8 +248,8 @@ service cloud.firestore {
     // Gedeelde schema's: directe `get` op exacte code (deeplinks/QR werken ook
     // zonder login), collectie oplijsten is verboden (`list: false`).
     // Verlopen documenten (`expiresAt <= request.time`) zijn niet meer leesbaar.
-    // Schrijven vereist een Firebase Auth token (Google of Anoniem) en strenge
-    // veldvalidatie op zowel create als update.
+    // Schrijven vereist een Firebase Auth token (Google of Anoniem) en verplichte
+    // `createdAt` + `expiresAt` TTL (max 31 dagen) op zowel create als update.
     match /shared_plans/{code} {
       allow get: if resource == null
         || !('expiresAt' in resource.data)

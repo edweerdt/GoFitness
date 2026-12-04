@@ -26,6 +26,18 @@ const FriendsManager = {
             : new Date().toISOString();
     },
 
+    _sanitizePhotoUrl(url) {
+        const clean = typeof url === 'string' ? url.trim() : '';
+        return clean.startsWith('https://') ? clean.slice(0, 500) : '';
+    },
+
+    _notifyError(message, err) {
+        if (err) console.error(message, err);
+        if (this.app && typeof this.app.showToast === 'function') {
+            this.app.showToast(message, 'error');
+        }
+    },
+
     init(deps) {
         this.store = deps.store;
         this.app = deps.app;
@@ -104,7 +116,7 @@ const FriendsManager = {
         if (!db || !this.isSignedInUser() || !friendCode || !FRIEND_CODE_REGEX.test(friendCode)) return;
 
         const displayName = ((this.userProfile && this.userProfile.displayName) || this.user.displayName || 'Sporter').slice(0, 80);
-        const photoURL = ((this.userProfile && this.userProfile.photoURL) || this.user.photoURL || '').slice(0, 500);
+        const photoURL = this._sanitizePhotoUrl((this.userProfile && this.userProfile.photoURL) || this.user.photoURL);
 
         await db.collection('friendCodes').doc(friendCode).set({
             uid: this.user.uid,
@@ -136,7 +148,7 @@ const FriendsManager = {
             const newProfile = {
                 uid: this.user.uid,
                 displayName: (this.user.displayName || 'Sporter').slice(0, 80),
-                photoURL: (this.user.photoURL || '').slice(0, 500),
+                photoURL: this._sanitizePhotoUrl(this.user.photoURL),
                 friendCode: friendCode,
                 createdAt: this._serverTimestamp(),
                 lastActive: this._serverTimestamp()
@@ -335,7 +347,7 @@ const FriendsManager = {
         }
 
         const myName = ((this.userProfile && this.userProfile.displayName) || this.user.displayName || 'Sporter').slice(0, 80);
-        const myPhoto = ((this.userProfile && this.userProfile.photoURL) || this.user.photoURL || '').slice(0, 500);
+        const myPhoto = this._sanitizePhotoUrl((this.userProfile && this.userProfile.photoURL) || this.user.photoURL);
         const myFriendCode = ((this.userProfile && this.userProfile.friendCode) || '').slice(0, 32);
 
         await reqRef.set({
@@ -357,48 +369,62 @@ const FriendsManager = {
         const db = getDb();
         if (!db || !this.isSignedInUser() || !requestId) return;
 
-        const reqRef = db.collection('friendRequests').doc(requestId);
-        const reqDoc = await reqRef.get();
-        if (!reqDoc.exists) return;
+        try {
+            const reqRef = db.collection('friendRequests').doc(requestId);
+            const reqDoc = await reqRef.get();
+            if (!reqDoc.exists) return;
 
-        const reqData = reqDoc.data();
-        const fromUid = reqData && reqData.fromUid;
-        if (!fromUid || reqData.toUid !== this.user.uid || reqData.status !== 'pending') return;
+            const reqData = reqDoc.data();
+            const fromUid = reqData && reqData.fromUid;
+            if (!fromUid || reqData.toUid !== this.user.uid || reqData.status !== 'pending') return;
 
-        const since = this._serverTimestamp();
-        const myFriendRef = db.collection('users').doc(this.user.uid).collection('friends').doc(fromUid);
-        const theirFriendRef = db.collection('users').doc(fromUid).collection('friends').doc(this.user.uid);
+            const expectedRequestId = `${fromUid}_${this.user.uid}`;
+            if (requestId !== expectedRequestId) {
+                this._notifyError('Dit oude vriendverzoek is verlopen. Vraag je vriend om opnieuw een verzoek te sturen.');
+                return;
+            }
 
-        const myFriendData = {
-            uid: fromUid,
-            displayName: (reqData.fromName || 'Vriend').slice(0, 80),
-            photoURL: (reqData.fromPhoto || '').slice(0, 500),
-            friendCode: (reqData.fromFriendCode || '').slice(0, 32),
-            since: since
-        };
-        const theirFriendData = {
-            uid: this.user.uid,
-            displayName: ((this.userProfile && this.userProfile.displayName) || this.user.displayName || 'Vriend').slice(0, 80),
-            photoURL: ((this.userProfile && this.userProfile.photoURL) || this.user.photoURL || '').slice(0, 500),
-            friendCode: ((this.userProfile && this.userProfile.friendCode) || '').slice(0, 32),
-            since: since
-        };
+            const since = this._serverTimestamp();
+            const myFriendRef = db.collection('users').doc(this.user.uid).collection('friends').doc(fromUid);
+            const theirFriendRef = db.collection('users').doc(fromUid).collection('friends').doc(this.user.uid);
 
-        // Atomair: beide vriendschapsdocumenten aanmaken + verzoek verwijderen in één batch,
-        // zodat Firestore rules kunnen afdwingen dat alleen een bestaand pending verzoek
-        // mag worden omgezet in een wederzijdse vriendschap.
-        const batch = db.batch();
-        batch.set(myFriendRef, myFriendData);
-        batch.set(theirFriendRef, theirFriendData);
-        batch.delete(reqRef);
-        await batch.commit();
+            const myFriendData = {
+                uid: fromUid,
+                displayName: (reqData.fromName || 'Vriend').slice(0, 80),
+                photoURL: this._sanitizePhotoUrl(reqData.fromPhoto),
+                friendCode: (reqData.fromFriendCode || '').slice(0, 32),
+                since: since
+            };
+            const theirFriendData = {
+                uid: this.user.uid,
+                displayName: ((this.userProfile && this.userProfile.displayName) || this.user.displayName || 'Vriend').slice(0, 80),
+                photoURL: this._sanitizePhotoUrl((this.userProfile && this.userProfile.photoURL) || this.user.photoURL),
+                friendCode: ((this.userProfile && this.userProfile.friendCode) || '').slice(0, 32),
+                since: since
+            };
+
+            // Atomair: beide vriendschapsdocumenten aanmaken + verzoek verwijderen in één batch,
+            // zodat Firestore rules kunnen afdwingen dat alleen een bestaand pending verzoek
+            // mag worden omgezet in een wederzijdse vriendschap.
+            const batch = db.batch();
+            batch.set(myFriendRef, myFriendData);
+            batch.set(theirFriendRef, theirFriendData);
+            batch.delete(reqRef);
+            await batch.commit();
+        } catch (e) {
+            this._notifyError('Kon vriendverzoek niet accepteren. Probeer het opnieuw.', e);
+        }
     },
 
     // Weiger een vriendverzoek
     async rejectFriendRequest(requestId) {
         const db = getDb();
         if (!db || !this.isSignedInUser() || !requestId) return;
-        await db.collection('friendRequests').doc(requestId).delete();
+        try {
+            await db.collection('friendRequests').doc(requestId).delete();
+        } catch (e) {
+            this._notifyError('Kon vriendverzoek niet weigeren. Probeer het opnieuw.', e);
+        }
     },
 
     // Verwijder een vriend (wederzijds)
@@ -406,21 +432,25 @@ const FriendsManager = {
         const db = getDb();
         if (!db || !this.isSignedInUser() || !friendUid) return;
 
-        const myFriendRef = db.collection('users').doc(this.user.uid).collection('friends').doc(friendUid);
-        const theirFriendRef = db.collection('users').doc(friendUid).collection('friends').doc(this.user.uid);
+        try {
+            const myFriendRef = db.collection('users').doc(this.user.uid).collection('friends').doc(friendUid);
+            const theirFriendRef = db.collection('users').doc(friendUid).collection('friends').doc(this.user.uid);
 
-        if (typeof db.batch === 'function') {
-            const batch = db.batch();
-            batch.delete(myFriendRef);
-            batch.delete(theirFriendRef);
-            await batch.commit();
-        } else {
-            await myFriendRef.delete();
-            await theirFriendRef.delete();
-        }
+            if (typeof db.batch === 'function') {
+                const batch = db.batch();
+                batch.delete(myFriendRef);
+                batch.delete(theirFriendRef);
+                await batch.commit();
+            } else {
+                await myFriendRef.delete();
+                await theirFriendRef.delete();
+            }
 
-        if (this.selectedFriendUid === friendUid) {
-            this.selectedFriendUid = this.friends.length > 0 ? this.friends[0].uid : null;
+            if (this.selectedFriendUid === friendUid) {
+                this.selectedFriendUid = this.friends.length > 0 ? this.friends[0].uid : null;
+            }
+        } catch (e) {
+            this._notifyError('Kon vriend niet verwijderen. Probeer het opnieuw.', e);
         }
     }
 };

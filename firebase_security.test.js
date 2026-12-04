@@ -114,6 +114,7 @@ describe('GOF-73: FriendsManager security hardening', () => {
         FriendsManager.app = {
             currentView: 'friends',
             renderFriends: jest.fn(),
+            showToast: jest.fn(),
             calculateExerciseMaxesByMuscleGroup: jest.fn(() => ({})),
             calculateStreak: jest.fn(() => 0)
         };
@@ -333,6 +334,34 @@ describe('GOF-73: FriendsManager security hardening', () => {
             expect(db._docs.has('friendRequests/alice_bob')).toBe(true);
         });
 
+        it('toont een duidelijke foutmelding bij verouderd random-ID verzoek en bij Firestore-fouten', async () => {
+            db = createMockFirestore({
+                'friendRequests/legacyAutoId123': {
+                    fromUid: 'alice',
+                    fromName: 'Alice',
+                    toUid: 'bob',
+                    status: 'pending'
+                }
+            });
+            global.getDb = jest.fn(() => db);
+            FriendsManager.user = { uid: 'bob', isAnonymous: false, displayName: 'Bob' };
+
+            await FriendsManager.acceptFriendRequest('legacyAutoId123');
+            expect(db._batchCommits.length).toBe(0);
+            expect(FriendsManager.app.showToast).toHaveBeenCalledWith(
+                expect.stringContaining('oude vriendverzoek is verlopen'),
+                'error'
+            );
+        });
+
+        it('filtert niet-https photoURL waarden (http/javascript/data) weg naar lege string', () => {
+            expect(FriendsManager._sanitizePhotoUrl('https://lh3.googleusercontent.com/avatar.png'))
+                .toBe('https://lh3.googleusercontent.com/avatar.png');
+            expect(FriendsManager._sanitizePhotoUrl('http://evil.example/pixel.png')).toBe('');
+            expect(FriendsManager._sanitizePhotoUrl('javascript:alert(1)')).toBe('');
+            expect(FriendsManager._sanitizePhotoUrl('data:image/svg+xml,<svg/>')).toBe('');
+        });
+
         it('verwijdert vriendschap wederzijds in één atomaire batch', async () => {
             db = createMockFirestore({
                 'users/alice/friends/bob': { uid: 'bob' },
@@ -379,6 +408,25 @@ describe('GOF-73: FriendsManager security hardening', () => {
             expect(db._docs.get('shared_plans/GF-AAAA-BBBB').ownerUid).toBe('oude-anon-uid');
             expect(db._docs.get(`shared_plans/${newCode}`).ownerUid).toBe('nieuwe-google-uid');
         });
+
+        it('stopt direct zonder Firestore-calls als Firebase Auth aanwezig is maar anonieme login mislukt', async () => {
+            const mockCollection = jest.fn();
+            global.getDb = jest.fn(() => ({ collection: mockCollection }));
+            global.getAuth = jest.fn(() => ({
+                currentUser: null,
+                signInAnonymously: jest.fn().mockRejectedValue(new Error('auth/operation-not-allowed'))
+            }));
+
+            const plan = {
+                id: 'p-auth-fail',
+                name: 'Test Schema',
+                sessions: [{ name: 'S1', exercises: [{ name: 'Squat', sets: 3 }] }]
+            };
+
+            const code = await app.publishPlanToCloud(plan);
+            expect(code).toBeNull();
+            expect(mockCollection).not.toHaveBeenCalled();
+        });
     });
 });
 
@@ -422,9 +470,21 @@ describe('GOF-73: Firebase security rules & configuratie invarianten', () => {
 
     it('handhaaft expiresAt en payload-validatie op shared_plans create & update en default-deny onderaan', () => {
         expect(firestoreRules).toContain('resource.data.expiresAt > request.time');
+        expect(firestoreRules).toContain('data.createdAt is timestamp');
+        expect(firestoreRules).toContain('data.expiresAt is timestamp');
+        expect(firestoreRules).toContain('data.expiresAt > request.time');
         expect(firestoreRules).toContain("duration.value(31, 'd')");
         const payloadValidations = firestoreRules.match(/validSharedPlanPayload\(request\.resource\.data\)/g) || [];
         expect(payloadValidations.length).toBe(2);
         expect(firestoreRules).toMatch(/match \/\{document=\*\*\}\s*\{\s*allow read, write: if false;\s*\}/);
+    });
+
+    it('bindt friendCodes 1-op-1 aan users/{uid}.friendCode, verbiedt friend-updates en valideert https photoURL & stats', () => {
+        const ownsMatches = firestoreRules.match(/ownsActiveFriendCode\(code\)/g) || [];
+        expect(ownsMatches.length).toBeGreaterThanOrEqual(3); // definitie + create + update
+        expect(firestoreRules).toContain('allow update: if false;');
+        expect(firestoreRules).toContain("data[field].matches('^https://.*')");
+        expect(firestoreRules).toContain('function validUserStats(data)');
+        expect(firestoreRules).toContain("requestId[0 : uidLen + 1] == request.auth.uid + '_'");
     });
 });
